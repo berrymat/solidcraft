@@ -199,6 +199,61 @@ fn parts_of_a_ball_keep_their_chord_and_angle() {
     }
 }
 
+/// SolidCraft #41672: a ball joined on a cylinder's rim, its centre a hair outside the wall. The
+/// ball's face then keeps its south pole, and the curve where it meets the wall passes the pole as
+/// near as the centre lies to the wall (0.00002 to 0.0005 mm here), nearer than the ring round the
+/// pole got before the rounds of splitting ran out: the boundary crossed the ring and the body was
+/// refused. `turn` is the angle of the cylinder's seam, which the ball's curve crosses. The mesh is
+/// closed, the ball's facets stay within the chord of it, and the volume is short of the body's by
+/// no more than a chord's depth over the mesh's area. Slivers beside the pole may still fold over,
+/// as they do on bodies like these that meshed before; none has the area of a square a chord wide.
+#[test]
+fn a_ball_on_a_rim_a_hair_past_its_pole_meshes() {
+    for (radius, [x, y], turn) in [
+        (10.0, [7.0711, 7.0711], 0.6131),
+        (10.0, [8.6603, 5.0], 0.6131),
+        (20.0, [18.478, 7.654], 0.6131),
+        (20.0, [18.4776, 7.6537], 0.6131),
+        (10.0, [7.0711, 7.0711], 44f64.to_radians()),
+    ] {
+        let what = format!("a ball at {x}, {y} on a rim of {radius}, seam at {turn}");
+        let wall = make_cylinder([0.0, 0.0, -radius], radius, radius).expect("cylinder");
+        let seam = solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).expect("a turn");
+        wall.transform(&seam).expect("turned");
+        let ball = make_sphere([x, y, 0.0], radius / 4.0).expect("ball");
+        let body = boolean(wall, ball, BooleanOp::Union).expect("join").expect("a body");
+        let b = record(&body);
+        let size = 2.75 * radius;
+        let tol = crate::MeshTolerance::export_of(size).chord;
+        let (plan, stats) = meshed(&b, &MeshSpec::chord(tol), size, None);
+        assert!(stats.over_tolerance.is_empty(), "{what}: {:?}", stats.over_tolerance);
+        let (m, refused) = plan.evaluate();
+        assert!(refused.is_empty(), "{what}: {refused:?}");
+        assert_closed(&plan.welded().expect("welded").0, &what);
+        let (mut volume, mut area) = (0.0, 0.0);
+        for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+            let ps @ [p, q, r] = corners(&m, t);
+            let n = cross(sub(q, p), sub(r, p));
+            volume += dot([p.x, p.y, p.z], n) / 6.0;
+            let out = t.iter().map(|&i| m.normals[i as usize]).fold([0.0; 3], |s, n| [s[0] + n.x, s[1] + n.y, s[2] + n.z]);
+            assert!(dot(n, out) > 0.0 || length(n) / 2.0 < tol * tol, "{what}: triangle {t:?} folds over, {} mm²", length(n) / 2.0);
+            area += length(n) / 2.0;
+            if matches!(b.faces[*f as usize].surface, brep::Surface::Sphere { .. }) {
+                let middle = |ps: &[P]| {
+                    let k = ps.len() as f64;
+                    [ps.iter().map(|p| p.x).sum::<f64>() / k - x, ps.iter().map(|p| p.y).sum::<f64>() / k - y, ps.iter().map(|p| p.z).sum::<f64>() / k]
+                };
+                for at in [middle(&ps), middle(&[p, q]), middle(&[q, r]), middle(&[r, p])] {
+                    let deep = radius / 4.0 - length(at);
+                    assert!(deep <= tol * (1.0 + 1e-6), "{what}: a facet {deep} off a chord of {tol}");
+                }
+            }
+        }
+        let short = body.volume(1e-9).expect("volume") - volume;
+        assert!(short.abs() <= tol * area, "{what}: the mesh is {short} mm³ short, over {area} mm²");
+    }
+}
+
 /// A quarter by a quarter turn of a ball of 12.5 as a rational spline of degree 2 by 2, cut into
 /// `n` by `n` pieces that change nothing, with control point `at` then moved `bump` away from the
 /// centre: a ball but for three by three of its pieces.

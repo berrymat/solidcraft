@@ -181,7 +181,10 @@ pub(crate) enum Sides {
     /// seamless face is cut along), which no node can be put on.
     Kept,
     /// It may not: the rounds of splitting ran out ([`MAX_SPLIT_ROUNDS`]); where that leaves
-    /// it short, the face is named ([`crate::ShapeLimit::Rounds`]).
+    /// it short, the face is named ([`crate::ShapeLimit::Rounds`]). A pole's ring that does not lie
+    /// inside the face still moves inward ([`MAX_RING_ROUNDS`]): the boundary crosses it otherwise.
+    Rings,
+    /// As [`Sides::Rings`], and its poles' rings stay where they are too.
     Exhausted,
     /// An incident edge reached the node limit during optional shaping.
     EdgeNodes,
@@ -207,6 +210,12 @@ enum Columns {
 /// Rounds of putting the boundary sides the mesh path's shaping splits on their edges and
 /// planning the faces of those edges again.
 const MAX_SPLIT_ROUNDS: usize = 16;
+
+/// Rounds after those that only move a pole's ring inside the face ([`ring_off_boundary`]), for a
+/// face whose boundary passes so near its pole that the ring was not inside it yet. Each halves the
+/// ring's distance from the pole and shaping adds no nodes to the boundary any more, so these take a
+/// ring from a metre to under a nanometre.
+const MAX_RING_ROUNDS: usize = 32;
 
 /// A face planned: its plan, or on the mesh path the boundary sides its shaping split.
 pub(crate) enum Planned {
@@ -439,24 +448,29 @@ fn plan_with_stations(
     let mut columns = vec![Columns::Own; faces.len()];
     let mut todo: Vec<usize> = (0..faces.len()).collect();
     // One round past the last that splits sides: for the faces found there to want their columns.
-    for round in 0..=MAX_SPLIT_ROUNDS + 1 {
+    // Then those that a face with a pole's ring off it needs.
+    for round in 0..=MAX_SPLIT_ROUNDS + 1 + MAX_RING_ROUNDS {
         let whole = round >= MAX_SPLIT_ROUNDS;
         let last = round > MAX_SPLIT_ROUNDS;
+        let rings = round <= MAX_SPLIT_ROUNDS + MAX_RING_ROUNDS;
         let done = crate::par::map(
             "face tessellation",
             &todo,
             curved >= PARALLEL_FACES,
             |&fi| {
                 let own = columns.get(fi) == Some(&Columns::Own);
+                let kept = kept.get(fi).copied().unwrap_or(true);
                 let purpose = match shape {
                     Some(shape) => {
                         let sides = if columns.get(fi) == Some(&Columns::Shared) {
                             Sides::Columns
                         } else if capped.get(fi) == Some(&true) {
                             Sides::EdgeNodes
+                        } else if whole && rings && !kept {
+                            Sides::Rings
                         } else if whole {
                             Sides::Exhausted
-                        } else if kept.get(fi).copied().unwrap_or(true) {
+                        } else if kept {
                             Sides::Kept
                         } else {
                             Sides::Split
@@ -4788,7 +4802,7 @@ fn plan_face_split(
         } else {
             shape.min_angle.to_radians()
         };
-        if shape.sides == Sides::Split {
+        if matches!(shape.sides, Sides::Split | Sides::Rings) {
             let far: Vec<SplitSide> = caps
                 .iter()
                 .map(|cap| {
@@ -4800,7 +4814,7 @@ fn plan_face_split(
                         ring_segments(turn, ring_angle),
                     );
                     let far = ring_too_far(cap, &fixed, reach);
-                    if !far.is_empty() {
+                    if shape.sides == Sides::Split && !far.is_empty() {
                         return Ok(far);
                     }
                     let off = ring_off_boundary(cap, &uvs, &fixed, &ranges);
@@ -5005,7 +5019,7 @@ fn plan_face_split(
         let whole_sides = match shape.sides {
             Sides::Split => None,
             Sides::Kept => Some(crate::ShapeLimit::SidesOnNoEdge),
-            Sides::Exhausted => Some(crate::ShapeLimit::Rounds),
+            Sides::Rings | Sides::Exhausted => Some(crate::ShapeLimit::Rounds),
             Sides::EdgeNodes | Sides::Columns => Some(crate::ShapeLimit::EdgeNodes),
         };
         // How far a flat point lies off the surface: from the point of its parameters, or off a ball
